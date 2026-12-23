@@ -4292,6 +4292,41 @@ class TestUpdatesService(BasePyTestCase):
         assert resp.json["update"]["request"] is None
         assert resp.json["update"]["status"] == "unpushed"
 
+    @mock.patch("bodhi.server.models.bugs.bugtracker.comment")
+    def test_unpush_comments_on_linked_bugs(self, comment):
+        """A successful unpush posts one withdrawal comment per linked bug."""
+        args = self.get_update("bodhi-2.0.0-3.fc17")
+        args["bugs"] = "56789, 67890"
+        with fml_testing.mock_sends(
+            update_schemas.UpdateReadyForTestingV3, update_schemas.UpdateRequestTestingV1
+        ):
+            resp = self.app.post_json("/updates/", args)
+
+        update = self.db.query(Update).filter_by(alias=resp.json["alias"]).one()
+        linked_bug_ids = sorted(bug.bug_id for bug in update.bugs)
+        assert {56789, 67890}.issubset(linked_bug_ids)
+        update.status = UpdateStatus.testing
+        self.db.commit()
+
+        path = f"/updates/{update.alias}/request"
+        payload = {"request": "unpush", "csrf_token": self.get_csrf_token()}
+        with fml_testing.mock_sends(
+            update_schemas.UpdateCommentV1, update_schemas.UpdateRequestUnpushV1
+        ):
+            resp = self.app.post_json(path, payload)
+
+        assert resp.json["update"]["status"] == "unpushed"
+        assert sorted(call.args[0] for call in comment.call_args_list) == linked_bug_ids
+        for call in comment.call_args_list:
+            assert "has been unpushed" in call.args[1]
+            assert update.abs_url() in call.args[1]
+
+        with fml_testing.mock_sends(
+            update_schemas.UpdateCommentV1, update_schemas.UpdateRequestUnpushV1
+        ):
+            self.app.post_json(path, payload)
+        assert comment.call_count == len(linked_bug_ids)
+
     def test_invalid_stable_request(self, *args):
         """
         Test submitting a stable request for an update that has yet to meet the stable requirements.

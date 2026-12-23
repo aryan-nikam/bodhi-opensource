@@ -40,9 +40,11 @@ def _complete_database_session(request):
     Args:
         request (pyramid.request.Request): The current web request.
     """
-    _rollback_or_commit(request)
-    server.Session().close()
-    server.Session.remove()
+    try:
+        _rollback_or_commit(request)
+    finally:
+        server.Session().close()
+        server.Session.remove()
 
 
 @subscriber(NewRequest)
@@ -72,7 +74,7 @@ def _prepare_request(event):
 
 def _rollback_or_commit(request):
     """
-    Commit the transaction if there are no exceptions, otherwise rollback.
+    Commit the transaction and send pending Bugzilla comments, or roll back on error.
 
     Args:
         request (pyramid.request.Request): The current web request.
@@ -81,3 +83,6 @@ def _rollback_or_commit(request):
         server.Session().rollback()
     else:
         server.Session().commit()
+        unpushed_update = getattr(request, "unpushed_update", None)
+        if unpushed_update is not None:
+            unpushed_update.comment_on_unpushed_bugs()

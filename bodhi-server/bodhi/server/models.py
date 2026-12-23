@@ -3579,6 +3579,12 @@ class Update(Base):
                     for bug in self.bugs:
                         bug.close_bug(self)
 
+    def comment_on_unpushed_bugs(self) -> None:
+        """Notify the linked Bugzilla bugs that this update was unpushed."""
+        comment = f"Update {self.alias} has been unpushed. See {self.abs_url()} for details."
+        for bug in self.bugs:
+            bug.add_comment(self, comment)
+
     def status_comment(self, db):
         """
         Add a comment to this update about a change in status.

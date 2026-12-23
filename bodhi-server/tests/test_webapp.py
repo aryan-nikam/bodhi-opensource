@@ -19,6 +19,7 @@
 
 from unittest import mock
 
+import pytest
 from bodhi.server import webapp
 
 
@@ -38,11 +39,13 @@ class TestCompleteDatabaseSession:
         assert Session_mock.return_value.commit.mock_calls == []
         assert Session_mock.return_value.close.mock_calls == [mock.call()]
         assert Session_mock.remove.mock_calls == [mock.call()]
+        request.unpushed_update.comment_on_unpushed_bugs.assert_not_called()
 
     def test_cleanup_no_exception(self):
         """Test cleanup() when there is not an Exception."""
         request = mock.Mock()
         request.exception = None
+        request.unpushed_update = None
 
         with mock.patch("bodhi.server.Session") as Session:
             webapp._complete_database_session(request)
@@ -52,6 +55,30 @@ class TestCompleteDatabaseSession:
         assert Session.return_value.commit.mock_calls == [mock.call()]
         assert Session.return_value.close.mock_calls == [mock.call()]
         assert Session.remove.mock_calls == [mock.call()]
+
+    def test_notify_bugzilla_after_commit(self):
+        """Send unpush comments after the request commits its transaction."""
+        request = mock.Mock(exception=None)
+        calls = mock.Mock()
+        calls.attach_mock(request.unpushed_update.comment_on_unpushed_bugs, "notify")
+
+        with mock.patch("bodhi.server.Session") as session:
+            calls.attach_mock(session.return_value.commit, "commit")
+            webapp._complete_database_session(request)
+
+        assert calls.mock_calls == [mock.call.commit(), mock.call.notify()]
+
+    def test_failed_commit_skips_bugzilla(self):
+        """Skip Bugzilla delivery and close the session if the commit fails."""
+        request = mock.Mock(exception=None)
+        with mock.patch("bodhi.server.Session") as session:
+            session.return_value.commit.side_effect = OSError("Database unavailable")
+            with pytest.raises(OSError, match="Database unavailable"):
+                webapp._complete_database_session(request)
+
+        request.unpushed_update.comment_on_unpushed_bugs.assert_not_called()
+        session.return_value.close.assert_called_once_with()
+        session.remove.assert_called_once_with()
 
 
 class TestPrepareRequest:
