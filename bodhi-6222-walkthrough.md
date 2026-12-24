@@ -13,25 +13,26 @@
 
 | File | Change |
 | --- | --- |
-| `bodhi-server/bodhi/server/services/updates.py` | For the explicit unpush action, refresh the update's state and lock fields under a database row lock. Record the update on the request only when the model call succeeds and the status moves from `testing` to `unpushed`. |
-| `bodhi-server/bodhi/server/webapp.py` | Commit the request's database work before sending its Bugzilla comments. A failed commit or request rollback skips delivery. A `finally` block closes and removes the scoped session even if finalization raises. |
-| `bodhi-server/bodhi/server/models.py` | Generate a short withdrawal comment containing the update ID and link. Loop through linked bugs using `Bug.add_comment()`, which already checks whether a parent security bug may receive the comment and calls the configured Bugzilla client. |
-| `bodhi-server/tests/services/test_updates.py` | Verify one comment per linked bug, the message text and link, and the absence of extra Bugzilla comments when the same request is repeated. |
-| `bodhi-server/tests/test_webapp.py` | Verify commit-before-notify ordering, skipping delivery on rollback or failed commit, and session cleanup after a failed commit. |
+| `bodhi-server/bodhi/server/services/updates.py` | For the explicit unpush action, refresh the update's state and lock fields under a database row lock. When the status moves from `testing` to `unpushed`, capture the eligible bug IDs and comment text on the request before commit. |
+| `bodhi-server/bodhi/server/webapp.py` | Commit the request's database work, then pass the captured IDs and text to the Bugzilla client. A failed commit or request rollback skips delivery. A `finally` block closes and removes the scoped session even if finalization raises. |
+| `bodhi-server/bodhi/server/models.py` | Generate a short withdrawal comment containing the update ID and link. Both withdrawal comments and `Bug.add_comment()` use the same eligibility check for parent security bugs. |
+| `bodhi-server/tests/services/test_updates.py` | Verify one comment per linked bug, stable recipients across commit, expected text, and coverage of repeated, rejected, and revoked requests, empty bug lists, and parent security bugs. |
+| `bodhi-server/tests/test_webapp.py` | Verify commit-before-notify ordering, skipping delivery on rollback or failed commit, session cleanup, and continuing to the next bug when a Bugzilla call fails. |
 | `news/6222.bug` | Add the user-facing release note. |
 
 ```mermaid
 flowchart TD
     API[Explicit unpush request] --> Lock[Lock update row and read its current status]
     Lock --> Update[Retag Koji builds and set Bodhi status to unpushed]
-    Update --> Commit[Commit the Bodhi transaction]
+    Update --> Prepare[Capture eligible bug IDs and withdrawal text]
+    Prepare --> Commit[Commit the Bodhi transaction]
     Commit --> Messages[Publish existing Fedora Messaging events]
     Commit --> Bugs[Post withdrawal comments on eligible linked Bugzilla bugs]
 ```
 
 The notification covers an explicit withdrawal. Bodhi also calls the lower-level `Update.unpush()` when it moves an edited build set back through testing. That call bypasses the API transition check. The Bugzilla side effect is a comment describing the Bodhi update. An update with zero linked bugs results in zero Bugzilla calls.
 
-The row lock makes a second concurrent PostgreSQL request read the state after the first transaction commits. It sees `unpushed` and skips Bugzilla delivery. The lock releases at commit, before any network request to Bugzilla. Delivery runs synchronously in the request finalizer and uses the existing Bugzilla client's best-effort behavior. An interruption after commit can still prevent a comment from reaching Bugzilla.
+The row lock makes a second concurrent PostgreSQL request read the state after the first transaction commits. It sees `unpushed` and skips Bugzilla delivery. The lock releases at commit, before any network request to Bugzilla. The finalizer receives plain IDs and text and can send the comments without reading the update again. Delivery runs synchronously and uses the existing Bugzilla client's best-effort behavior. An interruption after commit or an outage can still prevent a comment from reaching Bugzilla.
 
 ## Verification log
 
@@ -45,6 +46,15 @@ The row lock makes a second concurrent PostgreSQL request read the state after t
 - The full client suite passed 249 tests at 99.32% coverage. The full message suite passed 30 tests at 99.33% coverage. Both met their 99% thresholds.
 - The first full server run finished at 96.37% coverage after two mounted source files were edited during the run. The completed patch ran with the source held fixed and passed the coverage gate at 98.35%, with 1,733 passed and 2 skipped. The exploratory baseline comparison was stopped once the final run passed the gate.
 - `diff-cover`, comparing the working tree with `origin/develop`, measured 100% line coverage for all 16 changed executable lines. The container's source path was mapped to the Codespace checkout in a temporary copy of the XML report, as Bodhi's CI does before invoking `diff-cover`.
+
+### Follow-up review after the fork push
+
+- The first implementation carried the live `Update` object across the commit. The normal SQLAlchemy session reloads its data on access after commit, so a concurrent edit could change the linked bug list before delivery. I reproduced this by swapping bug `12345` for `67890` just after commit. The original code sent to `67890`.
+- The service regression test reproduced that failure against the pushed code before the production change. The fix captures the eligible bug IDs and exact message text while handling the unpush. The finalizer only sends that prepared data once commit succeeds.
+- Added checks for no linked bugs, protected parent security bugs, rejecting unpush from `pending` and `stable`, revoking a pending testing request, and continuing to a second recipient when the first Bugzilla request fails. The existing checks still exercise multiple bugs, a repeated unpush, rollback, and commit failure.
+- A separate PostgreSQL 17 check used Bodhi's real Bugzilla client and an isolated XML-RPC stub on loopback. A second database session changed the linked bug after commit, and the client sent the withdrawal comment to the original bug ID. Two overlapping requests still produced one comment. The first run reached the stub but the smoke script looked for the wrong field name in the received payload. I checked the installed client and corrected the assertion. The rerun verified the actual bug ID and comment text on the wire. No production Bugzilla instance or credentials were used.
+- The follow-up Fedora 44 run passed 1,739 server tests with 2 skipped and 98.36% server coverage. The client and message suites passed another 279 tests. `diff-cover` measured 100% line coverage across all 20 changed executable lines compared with upstream commit `0c55b95f`. Ruff, Flake8, pydocstyle, and `git diff --check` passed.
+- A focused rerun with `pytest -rs` confirmed the two skips were `test_correct_module_repo` and `test_module_repo_no_dnf_output`. Both check the fallback for environments without `libdnf5`, which is installed in the Fedora 44 image. All unpush tests ran.
 
 ## Reproduce in the Codespace
 
@@ -75,7 +85,7 @@ To rebuild from the checkout and run the server suite with the project's CI runn
 
 **Title** · Notify linked Bugzilla bugs when an update is unpushed
 
-An explicit unpush updates the Bodhi status and publishes a Fedora Messaging event. Bugzilla watchers currently receive no corresponding comment. This change sends each eligible linked bug a withdrawal comment after the Bodhi transaction commits. It includes the update ID and link. The regression tests cover multiple linked bugs, repeated requests, and transaction failure.
+An explicit unpush updates the Bodhi status and publishes a Fedora Messaging event. Bugzilla watchers currently receive no corresponding comment. This change captures eligible bug IDs during the unpush and sends each a withdrawal comment with the update ID and link after the transaction commits. The regression tests cover concurrent changes to the linked bugs, repeat requests, protected security bugs, and transaction and Bugzilla failures.
 
 Fixes #6222.
 

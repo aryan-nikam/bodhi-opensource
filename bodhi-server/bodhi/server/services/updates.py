@@ -254,7 +254,7 @@ def set_request(request):
             and previous_status is UpdateStatus.testing
             and update.status is UpdateStatus.unpushed
         ):
-            request.unpushed_update = update
+            request.unpush_bugzilla_comments = update.unpush_bugzilla_comments()
 
     return dict(update=update)
 

@@ -26,6 +26,7 @@ __init__ until we make a major Bodhi release. See https://github.com/fedora-infr
 """
 
 from bodhi import server
+from bodhi.server import bugs
 from pyramid.events import NewRequest, subscriber
 
 
@@ -83,6 +84,5 @@ def _rollback_or_commit(request):
         server.Session().rollback()
     else:
         server.Session().commit()
-        unpushed_update = getattr(request, "unpushed_update", None)
-        if unpushed_update is not None:
-            unpushed_update.comment_on_unpushed_bugs()
+        for bug_id, comment in getattr(request, "unpush_bugzilla_comments", ()):
+            bugs.bugtracker.comment(bug_id, comment)

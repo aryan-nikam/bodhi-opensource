@@ -3579,11 +3579,15 @@ class Update(Base):
                     for bug in self.bugs:
                         bug.close_bug(self)
 
-    def comment_on_unpushed_bugs(self) -> None:
-        """Notify the linked Bugzilla bugs that this update was unpushed."""
+    def unpush_bugzilla_comments(self) -> list[tuple[int, str]]:
+        """
+        Prepare withdrawal comments using this transaction's linked bugs.
+
+        Returns:
+            Pairs of Bugzilla bug IDs and comment text to send after commit.
+        """
         comment = f"Update {self.alias} has been unpushed. See {self.abs_url()} for details."
-        for bug in self.bugs:
-            bug.add_comment(self, comment)
+        return [(bug.bug_id, comment) for bug in self.bugs if bug.can_receive_comment(self)]
 
     def status_comment(self, db):
         """
@@ -4986,6 +4990,24 @@ class Bug(Base):
 
         return message
 
+    def can_receive_comment(self, update: Update) -> bool:
+        """
+        Check whether Bodhi can comment on this bug for the given update.
+
+        Args:
+            update: The update that is related to the bug.
+        Returns:
+            Whether this bug can receive an update comment.
+        """
+        if (
+            update.type is UpdateType.security
+            and self.parent
+            and update.status is not UpdateStatus.stable
+        ):
+            log.debug("Not commenting on parent security bug %s", self.bug_id)
+            return False
+        return True
+
     def add_comment(self, update: Update, comment: str | None = None) -> None:
         """
         Add a comment to the bug, pertaining to the given update.
@@ -4995,13 +5017,7 @@ class Bug(Base):
             comment: The comment to add to the bug. If None, a default message
                 is added to the bug. Defaults to None.
         """
-        if (
-            update.type is UpdateType.security
-            and self.parent
-            and update.status is not UpdateStatus.stable
-        ):
-            log.debug("Not commenting on parent security bug %s", self.bug_id)
-        else:
+        if self.can_receive_comment(update):
             if not comment:
                 comment = self.default_message(update)
             log.debug("Adding comment to Bug #%d: %s", self.bug_id, comment)
